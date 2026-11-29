@@ -178,14 +178,15 @@ function renderComment({ uploaded, videos, failed, collectionId }) {
   return lines.join("\n");
 }
 
-const hasCommand = (cmd) => spawnSync(cmd, ["-version"], { stdio: "ignore" }).status === 0;
+/** True when `cmd versionFlag` runs (ffmpeg takes -version, apt-get only --version). */
+const hasCommand = (cmd, versionFlag = "-version") => spawnSync(cmd, [versionFlag], { stdio: "ignore" }).status === 0;
 
 let ffmpegReady = null;
 /** ffmpeg on PATH, else installed with apt on Linux runners (GitHub's images don't ship it). */
 function ensureFfmpeg() {
   if (ffmpegReady === null) {
     ffmpegReady = hasCommand("ffmpeg");
-    if (!ffmpegReady && process.platform === "linux" && hasCommand("apt-get")) {
+    if (!ffmpegReady && process.platform === "linux" && hasCommand("apt-get", "--version")) {
       notice("Installing ffmpeg to convert recordings to MP4…");
       const apt = (args) =>
         spawnSync("sudo", ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", ...args], { stdio: ["ignore", "ignore", "inherit"] })
