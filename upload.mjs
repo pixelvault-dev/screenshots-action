@@ -3,12 +3,19 @@
 // Zero external dependencies — runs on the runner's Node (uses the global fetch
 // and Buffer). Globs screenshots, uploads them into one PixelVault collection
 // (a CI run) via POST /v1/images/batch, and optionally posts/updates a sticky
-// PR comment with the results.
+// PR comment with the results. With `video-pattern`, test recordings (Playwright's
+// video.webm, Cypress MP4s) are converted to MP4 with ffmpeg when needed, uploaded
+// into the same collection via POST /v1/videos, and shown in the comment as their
+// poster linked to a player (GitHub won't play a video hosted elsewhere).
 
-import { readFileSync, readdirSync, appendFileSync } from "node:fs";
-import { join, basename } from "node:path";
+import { readFileSync, readdirSync, appendFileSync, mkdtempSync } from "node:fs";
+import { join, basename, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const MAX_BATCH = 50; // server cap on images per /v1/images/batch request
+const MAX_DIRECT_VIDEO_BYTES = 100_000_000; // larger videos need the multipart API
 
 function input(name, def = "") {
   const v = process.env[`INPUT_${name.toUpperCase().replace(/-/g, "_")}`];
@@ -68,6 +75,8 @@ function readEvent() {
   }
 }
 
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
 async function upsertPrComment({ owner, repo, prNumber, token, body }) {
   const api = "https://api.github.com";
   const headers = {
@@ -118,31 +127,132 @@ function shareUrl(url) {
   return `https://pixelvault.dev/i/${path}?utm_source=share&utm_medium=markdown&utm_campaign=screenshots-action`;
 }
 
-function renderComment({ uploaded, failed, collectionId }) {
+/**
+ * PR-ready Markdown for a video (same format as the PixelVault CLI and MCP server):
+ * the poster linked to the share page's player, then a play link and the raw MP4.
+ * Signed and custom-domain URLs have no share page, so both links go to the file.
+ */
+function videoMarkdown(label, url, posterUrl) {
+  const page = shareUrl(url);
+  const target = page ?? url;
+  const play = `▶ [Play ${label}](<${target}>)` + (page ? ` · [MP4](<${url}>)` : "");
+  return posterUrl ? `[![${label}](<${posterUrl}>)](<${target}>)\n${play}` : play;
+}
+
+const markdownLabel = (text) => text.replace(/[[\]\\|]/g, "");
+
+function renderComment({ uploaded, videos, failed, collectionId }) {
   const MARKER = "<!-- pixelvault-upload-screenshots -->";
-  const rows = uploaded
-    .map((it) => {
-      const src = it.branded_url || it.url;
-      // A custom domain is the customer's own brand: link to it, not the share page.
-      const href = it.branded_url || shareUrl(it.url) || it.url;
-      return `| \`${it.filename}\` | [![${it.filename}](${src})](${href}) |`;
-    })
-    .join("\n");
+  const lines = [MARKER];
+  if (uploaded.length) {
+    const rows = uploaded
+      .map((it) => {
+        const src = it.branded_url || it.url;
+        // A custom domain is the customer's own brand: link to it, not the share page.
+        const href = it.branded_url || shareUrl(it.url) || it.url;
+        return `| \`${it.filename}\` | [![${it.filename}](${src})](${href}) |`;
+      })
+      .join("\n");
+    lines.push("### 📸 PixelVault screenshots", "", "| Screenshot | Preview |", "| --- | --- |", rows, "");
+  }
+  if (videos.length) {
+    const rows = videos
+      .map((it) => {
+        const label = markdownLabel(it.label);
+        // Table cells can't hold a line break, so the two Markdown lines join with <br>.
+        const cell = videoMarkdown(label, it.branded_url || it.url, it.poster_url).replace("\n", "<br>");
+        return `| \`${label}\` | ${cell} |`;
+      })
+      .join("\n");
+    lines.push("### 🎬 Recordings", "", "| Recording | Preview |", "| --- | --- |", rows, "");
+  }
+  const counts = videos.length
+    ? `${uploaded.length} screenshot(s), ${videos.length} recording(s)`
+    : `${uploaded.length} uploaded`;
   const failLine = failed.length
     ? `\n\n<sub>⚠️ ${failed.length} failed: ${failed
         .map((f) => `\`${f.filename}\` (${f.error})`)
         .join(", ")}</sub>`
     : "";
-  return [
-    MARKER,
-    "### 📸 PixelVault screenshots",
-    "",
-    "| Screenshot | Preview |",
-    "| --- | --- |",
-    rows,
-    "",
-    `<sub>${uploaded.length} uploaded · collection \`${collectionId}\`</sub>${failLine}`,
-  ].join("\n");
+  lines.push(`<sub>${counts} · collection \`${collectionId}\`</sub>${failLine}`);
+  return lines.join("\n");
+}
+
+const hasCommand = (cmd) => spawnSync(cmd, ["-version"], { stdio: "ignore" }).status === 0;
+
+let ffmpegReady = null;
+/** ffmpeg on PATH, else installed with apt on Linux runners (GitHub's images don't ship it). */
+function ensureFfmpeg() {
+  if (ffmpegReady === null) {
+    ffmpegReady = hasCommand("ffmpeg");
+    if (!ffmpegReady && process.platform === "linux" && hasCommand("apt-get")) {
+      notice("Installing ffmpeg to convert recordings to MP4…");
+      const apt = (args) =>
+        spawnSync("sudo", ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", ...args], { stdio: ["ignore", "ignore", "inherit"] })
+          .status === 0;
+      ffmpegReady = apt(["update", "-qq"]) && apt(["install", "-y", "-qq", "--no-install-recommends", "ffmpeg"]) && hasCommand("ffmpeg");
+    }
+  }
+  if (!ffmpegReady) throw new Error("needs ffmpeg to convert it to MP4; install ffmpeg before this step");
+}
+
+let workDir = null;
+/** An H.264/AAC fast-start MP4 for `file`: MP4s go as they are, anything else through ffmpeg. */
+function toMp4(file, index) {
+  if (/\.mp4$/i.test(file)) return file;
+  ensureFfmpeg();
+  workDir ||= mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), "pixelvault-"));
+  const out = join(workDir, `${index}.mp4`);
+  const result = spawnSync(
+    "ffmpeg",
+    [
+      "-nostdin", "-y", "-v", "error", "-i", file,
+      "-map", "0:v:0", "-map", "0:a?",
+      "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+      // H.264 needs even dimensions; Playwright's default 800x450 is fine, odd viewports are not.
+      // setsar=1 keeps square pixels, so 801x451 plays as 800x450 rather than 799x450.
+      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
+      "-c:a", "aac", "-b:a", "96k",
+      "-movflags", "+faststart",
+      out,
+    ],
+    { encoding: "utf8" }
+  );
+  if (result.status !== 0) throw new Error(`ffmpeg could not convert it: ${(result.stderr || "").trim().slice(0, 200)}`);
+  return out;
+}
+
+/** JSON with every non-ASCII character escaped, so it can travel in an HTTP header. */
+const asciiJson = (value) =>
+  JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+async function uploadVideo({ file, label, index, apiUrl, apiKey, collectionId, collectionName, visibility, expiresIn, signExpiresIn }) {
+  const bytes = readFileSync(toMp4(file, index));
+  if (bytes.length > MAX_DIRECT_VIDEO_BYTES) throw new Error("over 100 MB after conversion");
+  const digest = sha256(bytes);
+  // Same attempt + path + bytes replays the first upload instead of duplicating it;
+  // a re-run attempt records new videos into the same collection.
+  const key = `gha-${sha256(`${collectionName}:${process.env.GITHUB_RUN_ATTEMPT || "1"}:${label}:${digest}`).slice(0, 48)}`;
+  const filename = `${label.replace(/[\\/]+/g, "-").replace(/\.[^.]+$/, "")}.mp4`;
+  const res = await fetch(`${apiUrl}/v1/videos`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "video/mp4",
+      "X-PixelVault-Filename": encodeURIComponent(filename),
+      "X-PixelVault-Visibility": visibility,
+      "X-PixelVault-Collection-Id": collectionId,
+      "X-PixelVault-Metadata": asciiJson({ path: file }),
+      "Idempotency-Key": key,
+      "X-PixelVault-Content-SHA256": digest,
+      ...(expiresIn ? { "X-PixelVault-Expires-In": expiresIn } : {}),
+      ...(signExpiresIn ? { "X-PixelVault-Sign-Expires-In": signExpiresIn } : {}),
+    },
+    body: bytes,
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(body?.error?.message || `HTTP ${res.status}`);
+  return { label, ...body.data };
 }
 
 async function main() {
@@ -151,6 +261,11 @@ async function main() {
 
   const root = input("path", "test-results");
   const pattern = input("pattern", "*.png");
+  const videoPatterns = input("video-pattern")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map(globToRegExp);
   const type = input("collection-type", "ci_build");
   const name = input("collection-name") || `gh-${process.env.GITHUB_RUN_ID || "run"}`;
   const visibility = input("visibility", "private");
@@ -161,11 +276,14 @@ async function main() {
   const token = process.env.GITHUB_TOKEN;
 
   const re = globToRegExp(pattern);
-  const files = walk(root).filter((f) => re.test(basename(f)));
-  if (files.length === 0) {
-    notice(`No files matched ${root} / ${pattern} — nothing to upload.`);
+  const all = walk(root);
+  const videoFiles = all.filter((f) => videoPatterns.some((v) => v.test(basename(f))));
+  const files = all.filter((f) => re.test(basename(f)) && !videoFiles.includes(f));
+  if (files.length === 0 && videoFiles.length === 0) {
+    notice(`No files matched ${root} / ${pattern}${videoPatterns.length ? ` or ${input("video-pattern")}` : ""} — nothing to upload.`);
     setOutput("collection-id", "");
     setOutput("count", "0");
+    setOutput("video-count", "0");
     return;
   }
 
@@ -189,7 +307,29 @@ async function main() {
 
   let collectionId = "";
   const uploaded = [];
+  const videos = [];
   const failed = [];
+
+  // Videos join the collection by id, so create (or reuse) it up front. The image
+  // batch below upserts the same (type, name) row.
+  if (videoFiles.length) {
+    const { sign_expires_in: _signOnly, ...fields } = collection;
+    let res;
+    try {
+      res = await fetch(`${apiUrl}/v1/collections`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(fields),
+      });
+    } catch (err) {
+      fail(`Collection request failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      fail(`Could not create the collection (${res.status}): ${text.slice(0, 500)}`);
+    }
+    collectionId = (await res.json())?.data?.id || "";
+  }
 
   for (const group of chunk(files, MAX_BATCH)) {
     const images = group.map((f) => ({
@@ -220,15 +360,29 @@ async function main() {
     }
   }
 
+  for (const [index, file] of videoFiles.entries()) {
+    const label = relative(root, file) || basename(file);
+    try {
+      videos.push(
+        await uploadVideo({ file, label, index, apiUrl, apiKey, collectionId, collectionName: name, visibility, expiresIn, signExpiresIn })
+      );
+    } catch (err) {
+      failed.push({ filename: label, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   setOutput("collection-id", collectionId);
   setOutput("count", String(uploaded.length));
+  setOutput("video-count", String(videos.length));
   notice(
-    `Uploaded ${uploaded.length} screenshot(s)${
+    `Uploaded ${uploaded.length} screenshot(s)${videoFiles.length ? ` and ${videos.length} recording(s)` : ""}${
       failed.length ? `, ${failed.length} failed` : ""
     } → collection ${collectionId}`
   );
 
-  if (uploaded.length === 0) fail("No screenshots were uploaded (all items failed).");
+  if (uploaded.length + videos.length === 0) {
+    fail(`Nothing was uploaded (all items failed): ${failed.map((f) => `${f.filename}: ${f.error}`).join("; ")}`);
+  }
 
   if (prComment && prNumber && token) {
     await upsertPrComment({
@@ -236,7 +390,7 @@ async function main() {
       repo,
       prNumber,
       token,
-      body: renderComment({ uploaded, failed, collectionId }),
+      body: renderComment({ uploaded, videos, failed, collectionId }),
     });
   } else if (prComment && !prNumber) {
     notice("No pull request in context — skipping PR comment.");

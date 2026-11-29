@@ -17,6 +17,7 @@ jobs:
         run: |
           mkdir -p /tmp/empty
           out=$(mktemp)
-          INPUT_API_KEY=pv_live_x INPUT_PATH=/tmp/empty INPUT_PATTERN='*.png' \
+          INPUT_API_KEY=pv_live_x INPUT_PATH=/tmp/empty INPUT_PATTERN='*.png' INPUT_VIDEO_PATTERN='*.webm,*.mp4' \
             GITHUB_OUTPUT="$out" GITHUB_RUN_ID=1 node upload.mjs
           grep -q '^count=0$' "$out"
+          grep -q '^video-count=0$' "$out"

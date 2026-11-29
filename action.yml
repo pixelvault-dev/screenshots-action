@@ -1,5 +1,5 @@
 name: "PixelVault — Upload Screenshots"
-description: "Host CI screenshots (e.g. visual-regression diffs) on PixelVault and post them to the pull request."
+description: "Host CI screenshots and test recordings (e.g. visual-regression diffs, Playwright videos) on PixelVault and post them to the pull request."
 author: "PixelVault"
 branding:
   icon: "image"
@@ -15,6 +15,9 @@ inputs:
   pattern:
     description: "Filename glob to match under `path` (e.g. *.png, *-diff.png)."
     default: "*.png"
+  video-pattern:
+    description: "Comma-separated filename globs for test recordings to upload too (e.g. *.webm for Playwright, *.mp4 for Cypress). Off when empty. Non-MP4 files are converted with ffmpeg (installed with apt on Linux runners when missing)."
+    default: ""
   collection-type:
     description: "Collection type (the discriminator; keep the default for CI runs)."
     default: "ci_build"
@@ -47,6 +50,9 @@ outputs:
   count:
     description: "Number of screenshots successfully uploaded."
     value: ${{ steps.upload.outputs.count }}
+  video-count:
+    description: "Number of recordings successfully uploaded."
+    value: ${{ steps.upload.outputs.video-count }}
 
 runs:
   using: "composite"
@@ -58,6 +64,7 @@ runs:
         INPUT_API_KEY: ${{ inputs.api-key }}
         INPUT_PATH: ${{ inputs.path }}
         INPUT_PATTERN: ${{ inputs.pattern }}
+        INPUT_VIDEO_PATTERN: ${{ inputs.video-pattern }}
         INPUT_COLLECTION_TYPE: ${{ inputs.collection-type }}
         INPUT_COLLECTION_NAME: ${{ inputs.collection-name }}
         INPUT_VISIBILITY: ${{ inputs.visibility }}
