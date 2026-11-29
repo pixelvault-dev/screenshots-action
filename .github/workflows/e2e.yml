@@ -1,12 +1,13 @@
 name: e2e (self-test)
 
-# Manual smoke test: runs the action against the live PixelVault API (glob →
-# batch upload → signed URLs) to re-verify end to end. Trigger from the Actions
-# tab. Needs the repo secret PIXELVAULT_API_KEY to be a currently-valid key.
-# (The sticky-PR-comment step only fires on a pull_request context; the full
-# comment path was verified once in PR #1.)
+# Runs the action against the live PixelVault API: glob → batch upload of a
+# screenshot, plus a Playwright-style WebM recording converted to MP4 (ffmpeg is
+# installed by the action, as on any GitHub-hosted runner) → signed URLs → sticky
+# PR comment. Pull requests from this repo run it; fork PRs get no secrets, so
+# they skip. Needs the repo secret PIXELVAULT_API_KEY to be a currently-valid key.
 on:
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
@@ -14,27 +15,32 @@ permissions:
 
 jobs:
   selftest:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Generate a dummy diff screenshot
+      - name: Stage a failure screenshot and recording like Playwright's
         run: |
-          mkdir -p test-results
+          mkdir -p test-results/login-chromium
           echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > test-results/example-diff.png
+          cp .github/fixtures/recording.webm test-results/login-chromium/video.webm
 
-      - name: Upload screenshots (self-test)
+      - name: Upload screenshots and recordings (self-test)
         id: shots
         uses: ./
         with:
           api-key: ${{ secrets.PIXELVAULT_API_KEY }}
           path: test-results
           pattern: "*-diff.png"
+          video-pattern: "*.webm"
           visibility: private
+          expires-in: 86400
           collection-name: selftest-${{ github.run_id }}
 
       - name: Assert it uploaded
         run: |
           echo "collection-id=${{ steps.shots.outputs.collection-id }}"
-          echo "count=${{ steps.shots.outputs.count }}"
+          echo "count=${{ steps.shots.outputs.count }} video-count=${{ steps.shots.outputs.video-count }}"
           test "${{ steps.shots.outputs.count }}" = "1"
+          test "${{ steps.shots.outputs.video-count }}" = "1"
