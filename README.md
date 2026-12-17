@@ -4,7 +4,7 @@ Host CI screenshots (visual-regression diffs, Playwright/Cypress failures, etc.)
 recordings on [PixelVault](https://pixelvault.dev) and drop them straight into the pull
 request — no more digging through zip artifacts.
 
-It uploads matching images into a single **collection** (one CI run) via
+It uses the [image hosting API](https://pixelvault.dev/image-hosting-api/) to upload matching images into a single **collection** (one CI run) via
 `POST /v1/images/batch`, optionally adds recordings to the same collection via
 `POST /v1/videos`, then posts or updates a **sticky PR comment** with the results.
 
