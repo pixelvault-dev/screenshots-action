@@ -29,7 +29,7 @@ jobs:
           path: test-results
           pattern: "*-diff.png"
           visibility: private
-          sign-expires-in: 7776000   # 90 days
+          sign-expires-in: 2592000   # 30 days, the maximum
 ```
 
 ### Recordings (Playwright videos)
@@ -69,8 +69,9 @@ Set `PIXELVAULT_API_KEY` (a `pv_live_...` key) as a repository secret.
 | `collection-name` | CI run id | Idempotency key — re-running the job reuses the collection. |
 | `visibility` | `private` | `private` (signed URLs) or `public`. |
 | `expires-in` | — | Deletion TTL for screenshots and recordings, seconds. Blank = permanent. |
-| `sign-expires-in` | server default (7d) | Signature lifetime for private URLs, seconds. |
+| `sign-expires-in` | 7 days | Signature lifetime for private screenshot and recording URLs, seconds (60–2592000). |
 | `pr-comment` | `true` | Post/update a sticky PR comment. |
+| `comment-key` | — (one per PR) | Keeps a separate sticky comment per key, e.g. `${{ github.run_id }}` for one comment per run. |
 | `api-url` | `https://api.pixelvault.dev` | API base URL. |
 | `github-token` | `${{ github.token }}` | Token for the PR comment (`pull-requests: write`). |
 
@@ -90,7 +91,7 @@ Set `PIXELVAULT_API_KEY` (a `pv_live_...` key) as a repository secret.
   images at once). Over the cap, private uploads are rejected — use `visibility: public`
   or upgrade. Public hosting is unlimited on free.
 - **Private previews in the PR** render via GitHub's image proxy fetching the signed URL;
-  use a long `sign-expires-in` (and the action re-signs on each run) so they don't rot.
+  use a longer `sign-expires-in` (and the action re-signs on each run) for long reviews.
 - **Custom domains.** When the project has a ready custom domain, PR previews use the API-provided `branded_url`; canonical URLs remain the fallback.
 - **Share page links.** Each screenshot preview embeds the image itself; a recording shows
   its poster. Clicking a public `img.pixelvault.dev` preview opens its share page
@@ -104,6 +105,13 @@ Set `PIXELVAULT_API_KEY` (a `pv_live_...` key) as a repository secret.
 - **Idempotent.** Re-running a job upserts the same collection (`collection-name`), so the
   sticky comment updates in place instead of stacking. A retried upload of the same
   recording in the same run attempt returns the first upload instead of duplicating it.
+- **One comment per PR, or per run.** By default every run on a pull request rewrites the
+  same comment, so it shows the latest run only; earlier runs stay in their own
+  collections. To keep each run's results visible (a failing run next to its fix), set
+  `comment-key: ${{ github.run_id }}`; a re-run of the same run still updates its comment.
+  The comment's footer names the collection, so you can tell runs apart.
+- **Link lifetime.** Private screenshots and recordings are signed for 7 days unless you
+  set `sign-expires-in` (up to 30 days). A re-run signs fresh links.
 
 ## Development
 

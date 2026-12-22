@@ -37,6 +37,7 @@ jobs:
           visibility: private
           expires-in: 86400
           collection-name: selftest-${{ github.run_id }}
+          comment-key: selftest
 
       - name: Assert it uploaded
         run: |

@@ -31,11 +31,14 @@ inputs:
     description: "Image deletion TTL in seconds (optional; blank = permanent)."
     default: ""
   sign-expires-in:
-    description: "Signature lifetime in seconds for private URLs (optional; server default is 7 days)."
+    description: "Signature lifetime in seconds for private screenshot and recording URLs (optional; blank = 7 days for both)."
     default: ""
   pr-comment:
     description: "Post/update a sticky comment on the pull request with the screenshots."
     default: "true"
+  comment-key:
+    description: "Keeps a separate sticky comment per key (e.g. the run id, for one comment per run). Blank = one comment per pull request, updated by every run."
+    default: ""
   api-url:
     description: "PixelVault API base URL."
     default: "https://api.pixelvault.dev"
@@ -71,5 +74,6 @@ runs:
         INPUT_EXPIRES_IN: ${{ inputs.expires-in }}
         INPUT_SIGN_EXPIRES_IN: ${{ inputs.sign-expires-in }}
         INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
+        INPUT_COMMENT_KEY: ${{ inputs.comment-key }}
         INPUT_API_URL: ${{ inputs.api-url }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
