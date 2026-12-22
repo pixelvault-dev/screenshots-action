@@ -16,6 +16,17 @@ import { createHash } from "node:crypto";
 
 const MAX_BATCH = 50; // server cap on images per /v1/images/batch request
 const MAX_DIRECT_VIDEO_BYTES = 100_000_000; // larger videos need the multipart API
+// The batch endpoint signs private screenshots for 7 days by default, but POST /v1/videos
+// signs for 1 hour, so a blank `sign-expires-in` sends this for recordings: the comment's
+// screenshots and recordings then stop working at the same time.
+const DEFAULT_SIGN_EXPIRES_IN = String(7 * 24 * 60 * 60);
+const MARKER_PREFIX = "<!-- pixelvault-upload-screenshots";
+
+/** The hidden comment marker: one per PR by default, one per `comment-key` when set. */
+function commentMarker(key) {
+  const safe = key.replace(/[^A-Za-z0-9._-]+/g, "-");
+  return safe ? `${MARKER_PREFIX}:${safe} -->` : `${MARKER_PREFIX} -->`;
+}
 
 function input(name, def = "") {
   const v = process.env[`INPUT_${name.toUpperCase().replace(/-/g, "_")}`];
@@ -77,15 +88,14 @@ function readEvent() {
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
-async function upsertPrComment({ owner, repo, prNumber, token, body }) {
-  const api = "https://api.github.com";
+async function upsertPrComment({ owner, repo, prNumber, token, marker, body }) {
+  const api = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
     "User-Agent": "pixelvault-upload-screenshots",
     "Content-Type": "application/json",
   };
-  const MARKER = "<!-- pixelvault-upload-screenshots -->";
   try {
     const listRes = await fetch(
       `${api}/repos/${owner}/${repo}/issues/${prNumber}/comments?per_page=100`,
@@ -93,7 +103,7 @@ async function upsertPrComment({ owner, repo, prNumber, token, body }) {
     );
     const comments = listRes.ok ? await listRes.json() : [];
     const existing = Array.isArray(comments)
-      ? comments.find((c) => typeof c.body === "string" && c.body.includes(MARKER))
+      ? comments.find((c) => typeof c.body === "string" && c.body.includes(marker))
       : null;
 
     const payload = JSON.stringify({ body });
@@ -141,9 +151,8 @@ function videoMarkdown(label, url, posterUrl) {
 
 const markdownLabel = (text) => text.replace(/[[\]\\|]/g, "");
 
-function renderComment({ uploaded, videos, failed, collectionId }) {
-  const MARKER = "<!-- pixelvault-upload-screenshots -->";
-  const lines = [MARKER];
+function renderComment({ marker, uploaded, videos, failed, collectionId, collectionName }) {
+  const lines = [marker];
   if (uploaded.length) {
     const rows = uploaded
       .map((it) => {
@@ -174,7 +183,7 @@ function renderComment({ uploaded, videos, failed, collectionId }) {
         .map((f) => `\`${f.filename}\` (${f.error})`)
         .join(", ")}</sub>`
     : "";
-  lines.push(`<sub>${counts} · collection \`${collectionId}\`</sub>${failLine}`);
+  lines.push(`<sub>${counts} · collection \`${markdownLabel(collectionName)}\` (\`${collectionId}\`)</sub>${failLine}`);
   return lines.join("\n");
 }
 
@@ -272,7 +281,9 @@ async function main() {
   const visibility = input("visibility", "private");
   const expiresIn = input("expires-in");
   const signExpiresIn = input("sign-expires-in");
+  const videoSignExpiresIn = visibility === "private" ? signExpiresIn || DEFAULT_SIGN_EXPIRES_IN : "";
   const prComment = input("pr-comment", "true") === "true";
+  const marker = commentMarker(input("comment-key"));
   const apiUrl = input("api-url", "https://api.pixelvault.dev").replace(/\/+$/, "");
   const token = process.env.GITHUB_TOKEN;
 
@@ -365,7 +376,18 @@ async function main() {
     const label = relative(root, file) || basename(file);
     try {
       videos.push(
-        await uploadVideo({ file, label, index, apiUrl, apiKey, collectionId, collectionName: name, visibility, expiresIn, signExpiresIn })
+        await uploadVideo({
+          file,
+          label,
+          index,
+          apiUrl,
+          apiKey,
+          collectionId,
+          collectionName: name,
+          visibility,
+          expiresIn,
+          signExpiresIn: videoSignExpiresIn,
+        })
       );
     } catch (err) {
       failed.push({ filename: label, error: err instanceof Error ? err.message : String(err) });
@@ -391,7 +413,8 @@ async function main() {
       repo,
       prNumber,
       token,
-      body: renderComment({ uploaded, videos, failed, collectionId }),
+      marker,
+      body: renderComment({ marker, uploaded, videos, failed, collectionId, collectionName: name }),
     });
   } else if (prComment && !prNumber) {
     notice("No pull request in context — skipping PR comment.");
