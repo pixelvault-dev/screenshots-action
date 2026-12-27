@@ -1,5 +1,5 @@
 name: "PixelVault — Upload Screenshots"
-description: "Host CI screenshots and test recordings (e.g. visual-regression diffs, Playwright videos) on PixelVault and post them to the pull request."
+description: "Post Playwright/Cypress failure screenshots and recordings to the pull request, hosted on PixelVault. No CI artifact zips."
 author: "PixelVault"
 branding:
   icon: "image"
